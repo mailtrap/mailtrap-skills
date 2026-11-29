@@ -92,14 +92,24 @@ curl -X POST https://mailtrap.io/api/inbound/folders/{folder_id}/inboxes \
   -d '{"name": "Support", "domain_id": 894}'
 ```
 
-For a custom-domain inbox, prepare the sending domain first: set `inbound_enabled: true` on it via the [Sending Domains API](https://docs.mailtrap.io/developers/email-sending/domains/update-domain), add the `inbound_mx` record that then appears in its `dns_records`, and wait for `inbound_verified` to become `true`. Each domain can be attached to only one inbox.
+For a custom-domain inbox, prepare the sending domain first ([Sending Domains API](https://docs.mailtrap.io/developers/email-sending/domains/update-domain)):
+
+```bash
+# Turn on inbound receiving for the domain (find domain_id with GET /api/domains)
+curl -X PATCH https://mailtrap.io/api/domains/{domain_id} \
+  -H "Authorization: Bearer $MAILTRAP_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"domain": {"inbound_enabled": true}}'
+```
+
+`GET /api/domains/{domain_id}` then lists an `inbound_mx` entry in `dns_records` (each entry has `key`, `name`, `type`, `value`, `status`). Add that MX record at your DNS provider and wait for `inbound_verified` to become `true`. Each domain can be attached to only one inbox.
 
 ## Webhooks
 
-Create a webhook in the UI ([Webhooks](https://mailtrap.io/webhooks) → Inbound Inboxes) or via the [Webhooks API](https://docs.mailtrap.io/developers/email-sending/webhooks/create-a-webhook) with `webhook_type: "inbound_receiving"`, your `url`, and `inbound_inbox_id` (omit it to cover every inbox in the account). Wrap the fields in a `webhook` object; a flat body returns `400`. Store the `signing_secret` returned on create.
+Create a webhook in the UI ([Webhooks](https://mailtrap.io/webhooks) → Inbound Inboxes) or via the [Webhooks API](https://docs.mailtrap.io/developers/email-sending/webhooks/create-a-webhook) with `webhook_type: "inbound_receiving"`, your `url`, and `inbound_inbox_id` (omit it to cover every inbox in the account). Wrap the fields in a `webhook` object; a flat body returns `400`. Store the signing secret from the create response (`data.signing_secret`); it is not returned again.
 
 ```bash
-curl -X POST https://mailtrap.io/api/accounts/{account_id}/webhooks \
+curl -X POST https://mailtrap.io/api/webhooks \
   -H "Authorization: Bearer $MAILTRAP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"webhook": {"url": "https://example.com/inbound", "webhook_type": "inbound_receiving", "inbound_inbox_id": 15}}'
@@ -112,13 +122,13 @@ The webhook is a **notification only**; it carries no body or attachments:
              "inbox_id": 15, "message_id": "1866872391602282496", "from": "…"}]}
 ```
 
-`timestamp` is Unix time in **milliseconds**, not seconds.
+`timestamp` is Unix time in **milliseconds**, not seconds. It is when the message was **received**, not when the webhook was sent. Do not reject events as "too old" by timestamp; rely on the signature and `event_id` deduplication.
 
 - **Verify the signature:** HMAC-SHA256 of the **raw request body** with the signing secret, hex-encoded, compared with the `Mailtrap-Signature` header.
-- **Fetch the message:** `GET /inboxes/{inbox_id}/messages/{message_id}` for bodies, headers, and attachments. Attachment `download_url` and `raw_message_url` expire; download during processing.
+- **Fetch the message:** `GET /inboxes/{inbox_id}/messages/{message_id}` for bodies, headers, and attachments. Bodies are in `text_body` and `html_body` (not `text`/`html`). Attachment `download_url` and `raw_message_url` expire; download during processing.
 - **Respond 2xx quickly** and queue slow work. Failed deliveries are retried every 5 minutes, up to 40 attempts ([Webhooks docs](https://docs.mailtrap.io/inbound-email/webhooks.md)).
 - **Deduplicate:** a retry can resend an event you already queued. Record each processed `event_id` and skip repeats, or a forwarding or ticketing flow can act on the same message twice.
-- **Polling instead:** `GET /inboxes/{inbox_id}/messages` returns newest first, up to 100 per page; pass the response's `last_id` back to get the next, **older** page. On each poll, keep paging until you reach a message you already processed (or `last_id` is `null`), so a busy interval doesn't skip mail. Remember processed message `id`s; don't compare them numerically.
+- **Polling instead:** `GET /inboxes/{inbox_id}/messages` returns messages under `data`, newest first, up to 100 per page. It lists **received** mail only; the inbox's own replies and forwards are not included, so a poller won't pick them up. Pass the response's `last_id` back to get the next, **older** page. On each poll, keep paging until you reach a message you already processed (or `last_id` is `null`), so a busy interval doesn't skip mail. Remember processed message `id`s; don't compare them numerically.
 
 ## Forwarding rules
 
