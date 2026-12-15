@@ -92,6 +92,8 @@ curl -X POST https://mailtrap.io/api/inbound/folders/{folder_id}/inboxes \
   -d '{"name": "Support", "domain_id": 894}'
 ```
 
+**Use a dedicated domain or subdomain for inbound** (e.g. `inbound.yourdomain.com`), not one that already receives mail through Google Workspace, Microsoft 365, or another provider. The inbound MX record applies to the whole domain, so replacing the existing MX records redirects the company's mail to Mailtrap.
+
 For a custom-domain inbox, prepare the sending domain first ([Sending Domains API](https://docs.mailtrap.io/developers/email-sending/domains/update-domain)):
 
 ```bash
@@ -103,6 +105,8 @@ curl -X PATCH https://mailtrap.io/api/domains/{domain_id} \
 ```
 
 `GET /api/domains/{domain_id}` then lists an `inbound_mx` entry in `dns_records` (each entry has `key`, `name`, `type`, `value`, `status`). Add that MX record at your DNS provider and wait for `inbound_verified` to become `true`. Each domain can be attached to only one inbox.
+
+An email sent to several addresses on your domain arrives as a separate message for each address, each with its own `message_id` and webhook event.
 
 ## Webhooks
 
@@ -158,7 +162,7 @@ See the [Forward rules API reference](https://docs.mailtrap.io/developers/inboun
 - Messages are grouped into **threads** using standard email headers (`Message-ID`, `In-Reply-To`, `References`). `GET /inboxes/{inbox_id}/threads/{thread_id}` returns the conversation with its messages, oldest first. `GET /inboxes/{inbox_id}/threads?search=...` filters by subject and by `from`/`to`/`cc`/`bcc` addresses (case-insensitive substring).
 - A thread also holds the inbox's own sent replies and forwards (`direction: "outbound"`, with a `delivery` status). Messages outside the retention window appear as `visibility_status: "placeholder"` entries with no content.
 - **Reply** body follows the Sending API shape: `text` and/or `html`; optional `to`, `cc`, `bcc`, `reply_to`, `attachments`, `headers`, `category`, `custom_variables`. If `to` is omitted, the reply goes to the original sender (or its `Reply-To`). Do not set `In-Reply-To`/`References` yourself.
-- **Reply-all** works like reply, but `cc` defaults to the original's `To` + `Cc` (minus the inbox's own addresses and the sender). To narrow it, pass `cc` (`[]` sends no copies). `to` only replaces the original sender.
+- **Reply-all** works like reply, but `cc` defaults to the original's `To` + `Cc` (minus the inbox's own addresses and the sender). On a custom-domain inbox, that leaves out **everyone at your domain**; to include them, pass the full `cc` list yourself. To narrow it, pass `cc` (`[]` sends no copies). `to` only replaces the original sender.
 - **Forward** has no default recipient: set `to` (and/or `cc`/`bcc`). The original body is quoted under your optional `text`/`html` note and its attachments are re-attached. Same `from` rules as reply.
 
   ```bash
