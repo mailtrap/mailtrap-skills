@@ -92,14 +92,28 @@ curl -X POST https://mailtrap.io/api/inbound/folders/{folder_id}/inboxes \
   -d '{"name": "Support", "domain_id": 894}'
 ```
 
-For a custom-domain inbox, prepare the sending domain first: set `inbound_enabled: true` on it via the [Sending Domains API](https://docs.mailtrap.io/developers/email-sending/domains/update-domain), add the `inbound_mx` record that then appears in its `dns_records`, and wait for `inbound_verified` to become `true`. Each domain can be attached to only one inbox.
+**Use a dedicated domain or subdomain for inbound** (e.g. `inbound.yourdomain.com`), not one that already receives mail through Google Workspace, Microsoft 365, or another provider. The inbound MX record applies to the whole domain, so replacing the existing MX records redirects the company's mail to Mailtrap.
+
+For a custom-domain inbox, prepare the sending domain first ([Sending Domains API](https://docs.mailtrap.io/developers/email-sending/domains/update-domain)):
+
+```bash
+# Turn on inbound receiving for the domain (find domain_id with GET /api/domains)
+curl -X PATCH https://mailtrap.io/api/domains/{domain_id} \
+  -H "Authorization: Bearer $MAILTRAP_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"domain": {"inbound_enabled": true}}'
+```
+
+`GET /api/domains/{domain_id}` then lists an `inbound_mx` entry in `dns_records` (each entry has `key`, `name`, `type`, `value`, `status`). Add that MX record at your DNS provider and wait for `inbound_verified` to become `true`. Each domain can be attached to only one inbox.
+
+An email sent to several addresses on your domain arrives as a separate message for each address, each with its own `message_id` and webhook event.
 
 ## Webhooks
 
-Create a webhook in the UI ([Webhooks](https://mailtrap.io/webhooks) → Inbound Inboxes) or via the [Webhooks API](https://docs.mailtrap.io/developers/email-sending/webhooks/create-a-webhook) with `webhook_type: "inbound_receiving"`, your `url`, and `inbound_inbox_id` (omit it to cover every inbox in the account). Wrap the fields in a `webhook` object; a flat body returns `400`. Store the `signing_secret` returned on create.
+Create a webhook in the UI ([Webhooks](https://mailtrap.io/webhooks) → Inbound Inboxes) or via the [Webhooks API](https://docs.mailtrap.io/developers/email-sending/webhooks/create-a-webhook) with `webhook_type: "inbound_receiving"`, your `url`, and `inbound_inbox_id` (omit it to cover every inbox in the account). Wrap the fields in a `webhook` object; a flat body returns `400`. Store the signing secret from the create response (`data.signing_secret`); it is not returned again.
 
 ```bash
-curl -X POST https://mailtrap.io/api/accounts/{account_id}/webhooks \
+curl -X POST https://mailtrap.io/api/webhooks \
   -H "Authorization: Bearer $MAILTRAP_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"webhook": {"url": "https://example.com/inbound", "webhook_type": "inbound_receiving", "inbound_inbox_id": 15}}'
@@ -112,13 +126,13 @@ The webhook is a **notification only**; it carries no body or attachments:
              "inbox_id": 15, "message_id": "1866872391602282496", "from": "…"}]}
 ```
 
-`timestamp` is Unix time in **milliseconds**, not seconds.
+`timestamp` is Unix time in **milliseconds**, not seconds. It is when the message was **received**, not when the webhook was sent. Do not reject events as "too old" by timestamp; rely on the signature and `event_id` deduplication.
 
 - **Verify the signature:** HMAC-SHA256 of the **raw request body** with the signing secret, hex-encoded, compared with the `Mailtrap-Signature` header.
-- **Fetch the message:** `GET /inboxes/{inbox_id}/messages/{message_id}` for bodies, headers, and attachments. Attachment `download_url` and `raw_message_url` expire; download during processing.
+- **Fetch the message:** `GET /inboxes/{inbox_id}/messages/{message_id}` for bodies, headers, and attachments. Bodies are in `text_body` and `html_body` (not `text`/`html`). Attachment `download_url` and `raw_message_url` expire; download during processing.
 - **Respond 2xx quickly** and queue slow work. Failed deliveries are retried every 5 minutes, up to 40 attempts ([Webhooks docs](https://docs.mailtrap.io/inbound-email/webhooks.md)).
 - **Deduplicate:** a retry can resend an event you already queued. Record each processed `event_id` and skip repeats, or a forwarding or ticketing flow can act on the same message twice.
-- **Polling instead:** `GET /inboxes/{inbox_id}/messages` returns newest first, up to 100 per page; pass the response's `last_id` back to get the next, **older** page. On each poll, keep paging until you reach a message you already processed (or `last_id` is `null`), so a busy interval doesn't skip mail. Remember processed message `id`s; don't compare them numerically.
+- **Polling instead:** `GET /inboxes/{inbox_id}/messages` returns messages under `data`, newest first, up to 100 per page. It lists **received** mail only; the inbox's own replies and forwards are not included, so a poller won't pick them up. Pass the response's `last_id` back to get the next, **older** page. On each poll, keep paging until you reach a message you already processed (or `last_id` is `null`), so a busy interval doesn't skip mail. Remember processed message `id`s; don't compare them numerically.
 
 ## Forwarding rules
 
@@ -148,7 +162,7 @@ See the [Forward rules API reference](https://docs.mailtrap.io/developers/inboun
 - Messages are grouped into **threads** using standard email headers (`Message-ID`, `In-Reply-To`, `References`). `GET /inboxes/{inbox_id}/threads/{thread_id}` returns the conversation with its messages, oldest first. `GET /inboxes/{inbox_id}/threads?search=...` filters by subject and by `from`/`to`/`cc`/`bcc` addresses (case-insensitive substring).
 - A thread also holds the inbox's own sent replies and forwards (`direction: "outbound"`, with a `delivery` status). Messages outside the retention window appear as `visibility_status: "placeholder"` entries with no content.
 - **Reply** body follows the Sending API shape: `text` and/or `html`; optional `to`, `cc`, `bcc`, `reply_to`, `attachments`, `headers`, `category`, `custom_variables`. If `to` is omitted, the reply goes to the original sender (or its `Reply-To`). Do not set `In-Reply-To`/`References` yourself.
-- **Reply-all** works like reply, but `cc` defaults to the original's `To` + `Cc` (minus the inbox's own addresses and the sender). To narrow it, pass `cc` (`[]` sends no copies). `to` only replaces the original sender.
+- **Reply-all** works like reply, but `cc` defaults to the original's `To` + `Cc` (minus the inbox's own addresses and the sender). On a custom-domain inbox, that leaves out **everyone at your domain**; to include them, pass the full `cc` list yourself. To narrow it, pass `cc` (`[]` sends no copies). `to` only replaces the original sender.
 - **Forward** has no default recipient: set `to` (and/or `cc`/`bcc`). The original body is quoted under your optional `text`/`html` note and its attachments are re-attached. Same `from` rules as reply.
 
   ```bash
